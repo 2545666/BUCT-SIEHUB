@@ -24,6 +24,7 @@ const fs = require('fs');
 const { rateLimit } = require('express-rate-limit');
 const { idOf, isConsistentIdentity, serializeFeedbackForViewer, paginationOf, canResetPassword, calculatePerformance, safeUploadType, matchesFileSignature } = require('./security-policy');
 const { installCulturePerformanceRoutes, CultureMonthlyScore, DepartmentMonthlyScore, serializeCultureScore } = require('./culture-performance');
+const { readSemesterPolicy, freezeSemesterPolicy } = require('./semester-policy');
 const { rubricFor, normalizeItems, scoreOf, summarizeSemester, supervisorKind, bonusItemFor } = require('./semester-performance');
 const { archiveMatchesDepartment, archivedPerformanceQuery, evaluationKey, ensureDepartmentEvaluationIndex } = require('./performance-scope');
 const { buildPerformanceOverview } = require('./performance-overview');
@@ -599,6 +600,7 @@ const performanceEvaluationSchema = new mongoose.Schema({
   bonusScore: { type: Number, default: 0, min: 0 },
   bonusReason: { type: String, default: '', maxlength: 500 },
   comment: { type: String, default: '', maxlength: 2000 },
+  policySnapshotId: { type: String, default: '' },
   anonymous: { type: Boolean, default: true }
 }, { timestamps: true });
 performanceEvaluationSchema.index(
@@ -607,6 +609,7 @@ performanceEvaluationSchema.index(
 );
 performanceEvaluationSchema.index({ organization: 1, department: 1, semester: 1, target: 1 });
 const PerformanceEvaluation = mongoose.model('PerformanceEvaluation', performanceEvaluationSchema);
+const SemesterPolicy = mongoose.model('SemesterPolicy', new mongoose.Schema({ _id: String, organization: String, department: String, semester: String, policy: mongoose.Schema.Types.Mixed }, { timestamps: true }));
 
 const performancePolicyDimensionSchema = new mongoose.Schema({
   key: { type: String, required: true },
@@ -913,6 +916,7 @@ const authenticate = async (req, res, next) => {
     
     req.user = user;
     req.auth = decoded;
+    trackDepartmentActivity(req);
     next();
   } catch (error) {
     return res.status(401).json({ success: false, message: '认证失败，请重新登录' });
@@ -929,6 +933,9 @@ const adminOnly = (req, res, next) => {
 
 // 记录审计日志
 const logAction = async (userId, action, resource, resourceId, details, req) => {
+  req.activityAction = action;
+  req.activityTarget = details?.activityName || details?.title || details?.name || details?.code || resourceId;
+  req.activityStatus = details?.status || '';
   try {
     await AuditLog.create({
       user: userId,
@@ -2544,7 +2551,6 @@ const canRecordPerformance = (actor, target, assignment) => {
 };
 const canManageRecord = (actor, record) => hasManagedAssignment(actor, record) &&
   ((record.memberRole || 'volunteer') === 'volunteer' || actor.isUltimateAdmin || isPerformancePresidium(actor));
-const leaderRecordPolicy = { dimensions: rubricFor('self', { memberRole: 'department_lead' }, {}).map(item => ({ ...item, maxScore: item.max, scoringMode: 'capped_additive', rule: item.description || '' })) };
 const evaluationTargetKind = (user = {}) => isPerformanceLeader(user) ? 'leader' : user.memberRole === 'volunteer' ? 'volunteer' : 'other';
 
 const canSubmitPerformanceEvaluation = (evaluator, target, kind, assignment) => {
@@ -2575,6 +2581,7 @@ const serializePerformanceEvaluation = (item, viewer, target) => ({
   id: item._id,
   target: target ? serializeUser(target) : { id: item.target },
   kind: item.kind,
+  policySnapshotId: item.policySnapshotId || '',
   kindLabel: PERFORMANCE_EVALUATION_KINDS[item.kind]?.label || item.kind,
   score: item.score,
   items: item.items || [],
@@ -2733,7 +2740,7 @@ const buildPerformanceSnapshot = async (userId, semesters = [], assignment = {},
     months.length ? monthlyModel.find(monthlyQuery).lean() : [],
     semesters.length ? PerformanceEvaluation.find({ target: userId, organization: assignment.organization, department: assignment.department, semester: { $in: [...semesters, ...months] } }).lean() : []
   ]);
-  const policy = assignment.memberRole === 'department_lead' ? leaderRecordPolicy : serializeDepartmentPerformancePolicy(policyDoc, assignment.organization, assignment.department);
+  const policy = serializeDepartmentPerformancePolicy(policyDoc, assignment.organization, assignment.department);
   const legacySnapshot = calculatePerformance(records, policy);
   const semesterScores = semesters.map(semester => (assignment.semesterPerformanceArchives || []).find(item => item.semester === semester && archiveMatchesDepartment(item, assignment.archivePrimary || assignment, assignment)) || summarizeSemester(evaluationDocs.filter(item => item.semester === semester), assignment, semester));
   const completedSemesters = semesterScores.filter(item => item.total != null);
@@ -3099,7 +3106,7 @@ async function createPerformanceRecords(actor, payload, assignment = null) {
       if (!assignment && getMemberDepartments(user).length > 1) bad('兼职成员请在具体部门工作台录入绩效');
       const scope = assignment || { organization: user.organization, department: user.department };
       if (!isValidManagedDepartment(scope) || !canRecordPerformance(actor, user, scope)) throw Object.assign(new Error('无权录入该成员的部门绩效'), { status: 403 });
-      const policy = user.memberRole === 'department_lead' ? leaderRecordPolicy : serializeDepartmentPerformancePolicy(await DepartmentPerformancePolicy.findOne(scope).lean(), scope.organization, scope.department);
+      const policy = serializeDepartmentPerformancePolicy(await DepartmentPerformancePolicy.findOne(scope).lean(), scope.organization, scope.department);
       if (!policy.dimensions.some(item => item.key === dimension)) bad('绩效维度无效');
       if (await CohortMembership.exists({ user: user._id, ...archivedPerformanceQuery(scope, semester) })) throw Object.assign(new Error('该成员本学期绩效已归档'), { status: 409 });
       if (user.memberRole === 'volunteer' && !await SemesterMember.exists({ semester, volunteer: user._id, ...scope, isActive: { $ne: false } })) bad('请先将成员加入本学期绩效名单');
@@ -3141,7 +3148,7 @@ async function archiveSemesterForMembers(members, semester, actorId) {
         ...result, ...assignment,
         evaluations: evaluations.map(item => ({ kind: item.kind, score: item.score, items: item.items || [], bonusScore: item.bonusScore || 0, bonusReason: item.bonusReason || '', comment: item.comment || '' })),
         activityRecords: records.map(serializeDepartmentPerformanceRecord),
-        policy: member.memberRole === 'department_lead' ? leaderRecordPolicy : serializeDepartmentPerformancePolicy(policyDoc, assignment.organization, assignment.department),
+        policy: serializeDepartmentPerformancePolicy(policyDoc, assignment.organization, assignment.department),
         archivedAt: new Date(), archivedBy: actorId
       }];
       changed = true;
@@ -3207,6 +3214,15 @@ async function feedbackSummary(query) {
 // ============================================
 
 // 健康检查
+app.get('/api/ready', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    if (mongoose.connection.readyState !== 1) throw new Error('database_not_ready');
+    await mongoose.connection.db.admin().ping({ timeoutMS: 2000 });
+    res.json({ success: true });
+  } catch { res.status(503).json({ success: false, message: '服务暂未就绪' }); }
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ 
     success: true, 
@@ -3746,6 +3762,7 @@ app.get('/api/hub/departments/:organization/:department/files/:id/download', aut
     if (relativePath.startsWith('..') || path.isAbsolute(relativePath) || !fs.existsSync(absolutePath)) {
       return res.status(404).json({ success: false, message: '文件不存在' });
     }
+    req.activityTarget = file.originalName || file.filename;
     res.download(absolutePath, file.originalName || file.filename);
   } catch (error) {
     res.status(500).json({ success: false, message: '下载部门资料失败' });
@@ -4103,7 +4120,7 @@ app.get('/api/hub/departments/:organization/:department/performance-workbench', 
       volunteers: volunteers.map(serializeUser),
       assessmentLeaders: assessmentLeaders.map(user => ({ id: user._id, name: user.name, memberRole: user.memberRole, positionTitle: user.positionTitle })),
       canRecordLeaders: Boolean(req.user.isUltimateAdmin || (isPerformancePresidium(req.user) && hasManagedAssignment(req.user, assignment))),
-      leaderPolicy: leaderRecordPolicy,
+      leaderPolicy: serializeDepartmentPerformancePolicy(policyDoc, assignment.organization, assignment.department),
       roster: rosterDocs.map(doc => doc.volunteer ? serializeUser(doc.volunteer) : null).filter(Boolean),
       records: records.filter(record => canManageRecord(req.user, record) || idOf(record.volunteer) === idOf(req.user)).map(serializeDepartmentPerformanceRecord),
       policy: serializeDepartmentPerformancePolicy(policyDoc, assignment.organization, assignment.department)
@@ -4156,6 +4173,7 @@ app.post('/api/hub/departments/:organization/:department/performance-records', a
     const assignment = req.params.organization ? { organization: req.params.organization, department: req.params.department } : null;
     if (assignment && !getDepartmentPerformanceAccess(req.user, assignment)) return res.status(403).json({ success: false, message: '当前身份不能录入该部门绩效' });
     const records = await createPerformanceRecords(req.user, req.body, assignment);
+    req.activityScopes = records;
     await logAction(req.user._id, 'create_performance_records', 'performanceRecord', req.user._id, { count: records.length }, req);
     res.json({ success: true, message: '绩效录入成功' });
   } catch (error) { res.status(error.status || 500).json({ success: false, message: error.status ? error.message : '绩效录入失败' }); }
@@ -4225,7 +4243,7 @@ app.get('/api/hub/departments/:organization/:department/performance-evaluations'
       if (target && !canViewPerformanceEvaluation(req.user, target, assignment)) row.target = { id: target._id, name: target.name, memberRole: target.memberRole };
       return row;
     });
-    const policy = serializeDepartmentPerformancePolicy(await DepartmentPerformancePolicy.findOne(assignment).lean(), assignment.organization, assignment.department);
+    const policy = await readSemesterPolicy(SemesterPolicy, { ...assignment, semester }, serializeDepartmentPerformancePolicy(await DepartmentPerformancePolicy.findOne(assignment).lean(), assignment.organization, assignment.department));
     const summary = allowedTargets.map(target => ({ target: serializeUser(target), ...summarizeSemester(serialized.filter(item => idOf(item.target) === idOf(target)), target, semester) }));
     const archivedTargetIds = new Set((await CohortMembership.distinct('user', archivedPerformanceQuery(assignment, semester))).map(String));
     const activityRecords = getDepartmentPerformanceAccess(req.user, assignment) ? await loadPerformanceRecords({ ...assignment, semester }) : [];
@@ -4236,11 +4254,11 @@ app.get('/api/hub/departments/:organization/:department/performance-evaluations'
       rubrics: Object.fromEntries(Object.keys(PERFORMANCE_EVALUATION_KINDS).filter(kind => canSubmitPerformanceEvaluation(req.user, target, kind, assignment)).map(kind => [kind, rubricFor(kind, target, policy)])),
       bonusItem: bonusItemFor(target, policy),
       activity: canSubmitPerformanceEvaluation(req.user, target, supervisorKind(target), assignment)
-        ? calculatePerformance(activityRecords.filter(record => idOf(record.volunteer) === idOf(target) && (record.memberRole || 'volunteer') === target.memberRole), target.memberRole === 'department_lead' ? leaderRecordPolicy : policy) : null
+        ? calculatePerformance(activityRecords.filter(record => idOf(record.volunteer) === idOf(target) && (record.memberRole || 'volunteer') === target.memberRole), policy) : null
     })).filter(target => target.allowedKinds.length);
     const allowedKinds = Object.keys(PERFORMANCE_EVALUATION_KINDS).filter(kind => targetUsers.some(target => canSubmitPerformanceEvaluation(req.user, target, kind, assignment)));
     const knownSemesters = await PerformanceEvaluation.distinct('semester', assignment);
-    res.json({ success: true, semester, currentSemester, ownActivityRecords: ownRecords.map(serializeDepartmentPerformanceRecord), reviewOpen: semester === currentSemester && await isSemesterReviewOpen(semester), semesters: [...new Set([currentSemester, semester, ...knownSemesters.filter(value => !/^\d{4}-\d{2}$/.test(value))])], weights: { supervisor: 70, self: 10, peer: 20 }, allowedKinds, targets, evaluations: serialized, summary });
+    res.json({ success: true, policyFrozen: Boolean(policy.frozen), semester, currentSemester, ownActivityRecords: ownRecords.map(serializeDepartmentPerformanceRecord), reviewOpen: semester === currentSemester && await isSemesterReviewOpen(semester), semesters: [...new Set([currentSemester, semester, ...knownSemesters.filter(value => !/^\d{4}-\d{2}$/.test(value))])], weights: { supervisor: 70, self: 10, peer: 20 }, allowedKinds, targets, evaluations: serialized, summary });
   } catch (error) {
     res.status(500).json({ success: false, message: '获取评价记录失败' });
   }
@@ -4268,7 +4286,7 @@ app.post('/api/hub/departments/:organization/:department/performance-evaluations
     if (await CohortMembership.exists({ user: target._id, ...archivedPerformanceQuery(assignment, semester) })) {
       return res.status(409).json({ success: false, message: '该学期绩效已归档，不能再修改' });
     }
-    const policy = serializeDepartmentPerformancePolicy(await DepartmentPerformancePolicy.findOne(assignment).lean(), assignment.organization, assignment.department);
+    const policy = await readSemesterPolicy(SemesterPolicy, { ...assignment, semester }, serializeDepartmentPerformancePolicy(await DepartmentPerformancePolicy.findOne(assignment).lean(), assignment.organization, assignment.department));
     const items = normalizeItems(req.body.items, rubricFor(kind, target, policy));
     if (!items) return res.status(400).json({ success: false, message: '请按本学期评分项目逐项填写有效分数' });
     const score = scoreOf(items);
@@ -4276,9 +4294,10 @@ app.post('/api/hub/departments/:organization/:department/performance-evaluations
     const bonusScore = bonusItem ? Number(req.body.bonusScore || 0) : 0;
     const bonusReason = sanitizeInput(req.body.bonusReason || '');
     if (!Number.isFinite(bonusScore) || bonusScore < 0 || (bonusItem?.maxScore != null && bonusScore > bonusItem.maxScore) || (bonusScore > 0 && !bonusReason) || bonusReason.length > 500 || comment.length > 2000) return res.status(400).json({ success: false, message: '评价意见或额外加分依据无效' });
+    const frozenPolicy = await freezeSemesterPolicy(SemesterPolicy, { ...assignment, semester }, policy);
     const evaluation = await PerformanceEvaluation.findOneAndUpdate(
       evaluationKey({ target: target._id, evaluator: req.user._id, semester, kind, ...assignment }),
-      { target: target._id, evaluator: req.user._id, organization: assignment.organization, department: assignment.department, semester, kind, score, items, bonusScore, bonusReason, comment, anonymous: true },
+      { target: target._id, evaluator: req.user._id, organization: assignment.organization, department: assignment.department, semester, kind, score, items, bonusScore, bonusReason, comment, policySnapshotId: frozenPolicy.snapshotId, anonymous: true },
       { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true }
     ).populate('evaluator', '-password');
     await logAction(req.user._id, 'upsert_performance_evaluation', 'performanceEvaluation', evaluation._id, { ...assignment, semester, targetId, kind }, req);
@@ -4560,7 +4579,7 @@ app.delete('/api/ultimate/cohorts/:id', authenticate, ultimateOnly, async (req, 
 app.get('/api/ultimate/users', authenticate, ultimateOnly, async (req, res) => {
   try {
     const users = await User.find().select('-password').sort({ createdAt: -1 }).lean();
-    res.json({ success: true, users: users.map(serializeUser) });
+    res.json({ success: true, users: users.map(user => ({ ...serializeUser(user), isActive: user.isActive !== false, createdAt: user.createdAt })) });
   } catch (error) {
     res.status(500).json({ success: false, message: '获取用户失败' });
   }
@@ -5138,6 +5157,9 @@ app.get('/api/my/login-logs', authenticate, ultimateOnly, async (req, res) => {
     res.status(500).json({ success: false, message: '获取登录日志失败' });
   }
 });
+
+const { installActivities } = require('./department-activities');
+const trackDepartmentActivity = installActivities({ app, mongoose, authenticate, User });
 
 app.get('/api/ultimate/account-logs', authenticate, ultimateOnly, async (req, res) => {
   try {
@@ -5950,6 +5972,7 @@ app.post('/api/admin/performance', authenticate, adminOnly, async (req, res) => 
     const assignment = req.params.organization ? { organization: req.params.organization, department: req.params.department } : null;
     if (assignment && !getDepartmentPerformanceAccess(req.user, assignment)) return res.status(403).json({ success: false, message: '当前身份不能录入该部门绩效' });
     const records = await createPerformanceRecords(req.user, req.body, assignment);
+    req.activityScopes = records;
     await logAction(req.user._id, 'create_performance_records', 'performanceRecord', req.user._id, { count: records.length }, req);
     res.json({ success: true, message: '绩效录入成功' });
   } catch (error) { res.status(error.status || 500).json({ success: false, message: error.status ? error.message : '绩效录入失败' }); }
@@ -5989,6 +6012,7 @@ app.post('/api/admin/performance/calibrate', authenticate, adminOnly, async (req
         values.set(String(change.volunteerId), { volunteer: change.volunteerId, score: Math.round((target - base) * 1000000) / 1000000 });
       }
       await PerformanceCalibration.findOneAndUpdate({ _id: key }, { ...query, values: [...values.values()], recordedBy: req.user._id, updatedAt: new Date() }, { upsert: true, new: true });
+      req.activityScopes = [assignment];
     });
     await logAction(req.user._id, 'calibrate_performance', 'performanceRecord', req.user._id, { semester, dimension, count: changes.length }, req);
     res.json({ success: true, message: '成绩已校准' });
@@ -6031,6 +6055,8 @@ app.delete('/api/admin/performance/:id', authenticate, adminOnly, async (req, re
       await record.deleteOne(); return true;
     });
     if (!deleted) return res.status(409).json({ success: false, message: '该成员本学期绩效已归档' });
+    req.activityScopes = [record];
+    req.activityTarget = record.activityName || record._id;
     res.json({ success: true, message: '记录已成功撤回' });
   } catch (error) { res.status(500).json({ success: false, message: '撤回失败' }); }
 });
@@ -6224,6 +6250,7 @@ const startServer = async () => {
       console.log(`🚀 HTTP 服务器运行在 http://${config.bindHost}:${config.port}`);
     });
 
+    trackDepartmentActivity.start();
     startWechatMpSyncScheduler();
   } catch (error) {
     console.error('❌ 服务器启动失败:', error);
@@ -6242,7 +6269,7 @@ app.isMobileUserAgent = isMobileUserAgent;
 app.shouldPersistLogin = shouldPersistLogin;
 app.filterCohortMembershipsForDisplay = filterCohortMembershipsForDisplay;
 app.backendHelpers = { authenticate, ensureFeedbackAccess, canReadFeedback, buildDepartmentScopedQuery, verifyEmailCode, issueEmailVerification, hashVerificationCode, getFirstAdminResponseAt, buildIdentityUpdate, commitUserIdentity, archiveCohort, buildPerformanceSnapshot, monthsForPerformanceSemesters, rankArchivedVolunteers, replaceRoster, createPerformanceRecords, loadPerformanceRecords, setAccountPassword, saveDepartmentIntroduction, serializePerformanceEvaluation, getDepartmentPerformanceAccess, canSubmitPerformanceEvaluation };
-app.models = { User, Feedback, Cohort, CohortMembership, SemesterMember, PerformanceRecord, PerformanceCalibration, PerformanceEvaluation, CultureMonthlyScore, DepartmentMonthlyScore, DepartmentPerformancePolicy, EmailVerification, VerificationWindow, OperationLock, SystemConfig, RevokedSession, PrivateUpload, Notification, AuditLog, DepartmentIntroduction, DepartmentIntroductionRevision };
+app.models = { SemesterPolicy, User, Feedback, Cohort, CohortMembership, SemesterMember, PerformanceRecord, PerformanceCalibration, PerformanceEvaluation, CultureMonthlyScore, DepartmentMonthlyScore, DepartmentPerformancePolicy, EmailVerification, VerificationWindow, OperationLock, SystemConfig, RevokedSession, PrivateUpload, Notification, AuditLog, LoginEvent, DepartmentIntroduction, DepartmentIntroductionRevision };
 Object.assign(app.backendHelpers, { canRecordPerformance, canManageRecord, archiveSemesterForMembers });
 
 if (require.main === module) {

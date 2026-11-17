@@ -15,7 +15,7 @@ test('every department keeps its own main items while peer reviews use observabl
     assert.deepEqual(rubricFor('self', volunteer, getVolunteerPerformancePolicy(assignment.organization, assignment.department)), main);
   }
   assert.equal(rubricFor('volunteer_peer', volunteer, policy).length, 4);
-  assert.notDeepEqual(rubricFor('self', leader, policy), rubricFor('self', volunteer, policy));
+  assert.deepEqual(rubricFor('self', leader, policy), rubricFor('self', volunteer, policy));
   assert.deepEqual(rubricFor('presidium_leader', leader, policy), rubricFor('self', leader, policy));
 });
 
@@ -55,4 +55,23 @@ test('department extra credit is counted once after the weighted semester score'
   const result = summarizeSemester(rows, volunteer, '2026-2027学年 第一学期');
   assert.equal(result.bonus, 3);
   assert.equal(result.total, 88);
+});
+
+ test('leaders share department main, peer and bonus dimensions across all nine departments', () => {
+  const { bonusItemFor } = require('./semester-performance');
+  for (const assignment of listDepartments()) {
+    const rules = getVolunteerPerformancePolicy(assignment.organization, assignment.department);
+    assert.deepEqual(rubricFor('presidium_leader', leader, rules), rubricFor('leader_volunteer', volunteer, rules));
+    assert.deepEqual(rubricFor('self', leader, rules), rubricFor('self', volunteer, rules));
+    for (const kind of ['leader_peer', 'volunteer_leader']) assert.deepEqual(rubricFor(kind, leader, rules), rubricFor('volunteer_peer', volunteer, rules));
+    assert.deepEqual(bonusItemFor(leader, rules), bonusItemFor(volunteer, rules));
+    const rubric = rubricFor('self', leader, rules);
+    assert.equal(scoreOf(normalizeItems(rubric.map(item => ({key: item.key, score: item.max})), rubric)), 100);
+  }
+ });
+test('mixed rubric keys or maxima do not produce a misleading total or radar', () => {
+  for (const next of [{ key: 'new', label: '新', max: 100, score: 100 }, { key: 'old', label: '旧', max: 50, score: 50 }]) {
+    const result = summarizeSemester([{kind:'leader_volunteer',score:100,items:[{key:'old',label:'旧',max:100,score:100}]},{kind:'leader_volunteer',score:100,items:[next]},{kind:'self',score:100},{kind:'volunteer_peer',score:100}], volunteer, 'test');
+    assert.equal(result.total, null); assert.deepEqual(result.dimensions, []); assert.equal(result.status, '评分标准不一致');
+  }
 });

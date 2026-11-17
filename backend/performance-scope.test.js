@@ -19,6 +19,8 @@ const response = () => ({ statusCode: 200, status(code) { this.statusCode = code
 const handler = (method, path) => app._router.stack.find(layer => layer.route?.path === path && layer.route.methods[method]).route.stack.at(-1).handle;
 const req = (user, scope, body = {}) => ({ user, params: scope, query: {}, body, headers: {}, ip: '127.0.0.1', get: () => '' });
 function mocks(t) {
+  t.mock.method(m.SemesterPolicy, 'findById', () => query(null));
+  t.mock.method(m.SemesterPolicy, 'findOneAndUpdate', (filter, update) => query({ _id: filter._id, ...update.$setOnInsert }));
   t.mock.method(m.OperationLock, 'findOneAndUpdate', async () => ({}));
   t.mock.method(m.OperationLock, 'deleteOne', async () => ({}));
   t.mock.method(m.SystemConfig, 'findOne', async () => ({ value: semester }));
@@ -64,7 +66,7 @@ test('part-time assignments grant member access only and validate identity edits
   assert.deepEqual(departmentMemberQuery(b).$or[1].volunteerDepartments.$elemMatch, b);
 });
 
-test('daily record writes use the selected department, and leader records use leader dimensions', async t => {
+test('daily record writes use the selected department, and leader records share department dimensions', async t => {
   mocks(t);
   let target = volunteer;
   t.mock.method(m.User, 'find', () => query([target]));
@@ -77,10 +79,10 @@ test('daily record writes use the selected department, and leader records use le
   assert.equal(saved[0].memberRole, 'volunteer');
   await assert.rejects(h.createPerformanceRecords(chair, payload), /具体部门/);
   target = lead;
-  await assert.rejects(h.createPerformanceRecords(lead, { ...payload, volunteerIds: [lead._id], dimension: 'planning' }, a), /无权/);
-  await h.createPerformanceRecords(ultimate, { ...payload, volunteerIds: [lead._id], dimension: 'planning' }, a);
+  await assert.rejects(h.createPerformanceRecords(lead, { ...payload, volunteerIds: [lead._id], dimension: 'attendance' }, a), /无权/);
+  await h.createPerformanceRecords(ultimate, { ...payload, volunteerIds: [lead._id], dimension: 'attendance' }, a);
   assert.equal(saved[1].memberRole, 'department_lead');
-  assert.equal(saved[1].dimension, 'planning');
+  assert.equal(saved[1].dimension, 'attendance');
   assert.equal(saved.length, 2);
 });
 

@@ -1,39 +1,24 @@
 const round = value => Math.round(value * 10) / 10;
 
-const PEER_ITEMS = {
-  volunteer: [
-    { key: 'cooperation', label: '合作配合', max: 30 },
-    { key: 'responsibility', label: '任务责任', max: 30 },
-    { key: 'communication', label: '沟通反馈', max: 20 },
-    { key: 'reliability', label: '守时与履约', max: 20 }
-  ],
-  leader: [
-    { key: 'guidance', label: '任务安排与指导', max: 30 },
-    { key: 'delivery', label: '推进与解决问题', max: 30 },
-    { key: 'fairness', label: '公平尊重', max: 20 },
-    { key: 'coordination', label: '跨部门协作', max: 20 }
-  ]
-};
-const LEADER_MAIN_ITEMS = [
-  { key: 'planning', label: '部门计划与任务落实', max: 30 },
-  { key: 'coordination', label: '团队组织与跨部门协作', max: 30 },
-  { key: 'guidance', label: '成员指导与培养', max: 20 },
-  { key: 'accountability', label: '问题响应与责任履行', max: 20 }
+const PEER_ITEMS = [
+  { key: 'cooperation', label: '合作配合', max: 30 },
+  { key: 'responsibility', label: '任务责任', max: 30 },
+  { key: 'communication', label: '沟通反馈', max: 20 },
+  { key: 'reliability', label: '守时与履约', max: 20 }
 ];
 
 const targetRole = target => target.memberRole === 'department_lead' ? 'leader' : 'volunteer';
 const supervisorKind = target => targetRole(target) === 'leader' ? 'presidium_leader' : 'leader_volunteer';
 const peerKinds = target => targetRole(target) === 'leader' ? ['leader_peer', 'volunteer_leader'] : ['volunteer_peer'];
-const bonusItemFor = (target, policy) => targetRole(target) === 'volunteer' ? (policy.dimensions || []).find(item => item.scoringMode === 'bonus') || null : null;
+const bonusItemFor = (target, policy) => (policy.dimensions || []).find(item => item.scoringMode === 'bonus') || null;
 
 function rubricFor(kind, target, policy) {
   if (kind === 'self' || kind === supervisorKind(target)) {
-    if (targetRole(target) === 'leader') return LEADER_MAIN_ITEMS;
     return (policy.dimensions || []).filter(item => item.scoringMode !== 'bonus').map(item => ({
       key: item.key, label: item.label, max: Number(item.maxScore || 0), description: item.rule || ''
     }));
   }
-  return peerKinds(target).includes(kind) ? PEER_ITEMS[targetRole(target)] : [];
+  return peerKinds(target).includes(kind) ? PEER_ITEMS : [];
 }
 
 function normalizeItems(input, rubric) {
@@ -64,6 +49,9 @@ function summarizeSemester(evaluations, target, semester) {
   const peerSources = peerKinds(target).map(kind => byKind[kind]).filter(value => value != null);
   const peer = peerSources.length ? round(peerSources.reduce((sum, value) => sum + value, 0) / peerSources.length) : null;
   const total = supervisor == null || self == null || peer == null ? null : round(supervisor * 0.7 + self * 0.1 + peer * 0.2 + bonus);
+  const mainRows = evaluations.filter(item => ['self', supervisorKind(target)].includes(item.kind) && Array.isArray(item.items) && item.items.length);
+  const signatures = new Set(mainRows.map(row => JSON.stringify(row.items.map(item => [item.key, Number(item.max)]).sort((a, b) => a[0].localeCompare(b[0])))));
+  if (signatures.size > 1) return { semester, total: null, supervisor, self, peer, bonus, byKind, dimensions: [], status: '评分标准不一致', warning: '评价使用了不同评分标准，请统一标准后重新评价。' };
   const detailedRows = supervisorRows.filter(item => Array.isArray(item.items) && item.items.length);
   const dimensions = detailedRows[0]?.items?.map(item => ({
     name: item.label, max: item.max,
