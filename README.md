@@ -2,6 +2,15 @@
 
 SIEHUB 是北京化工大学国际教育学院面向团委、学生会和普通学生的一体化学生工作平台。系统以“统一身份认证、部门模块分流、成熟业务系统接入”为核心，承载学生权益反馈、课程资源共享、部门主页展示、组织治理、绩效管理等功能。
 
+<p align="center">
+  <a href="https://sievox.cn"><img alt="SIEHUB 平台首页" src="https://img.shields.io/badge/SIEHUB-平台首页-175CD3?style=flat-square"></a>
+  <a href="https://sievox.cn/rights"><img alt="SIEVOX 学生权益反馈" src="https://img.shields.io/badge/SIEVOX-权益反馈-087F8C?style=flat-square"></a>
+  <a href="https://sievox.cn/siebridge"><img alt="SIEBridge 课程资源共享" src="https://img.shields.io/badge/SIEBridge-课程资源-7356BF?style=flat-square"></a>
+  <a href="#技术架构"><img alt="前端使用 React 和 Vite" src="https://img.shields.io/badge/UI-React%20%2B%20Vite-176B87?style=flat-square&amp;logo=react"></a>
+  <a href="./License"><img alt="MIT 许可证" src="https://img.shields.io/badge/License-MIT-388249?style=flat-square"></a>
+  <a href="https://github.com/2545666/BUCT-Student-Right-Feedback-System/actions/workflows/deploy.yml"><img alt="main 分支的部署工作流状态" src="https://github.com/2545666/BUCT-Student-Right-Feedback-System/actions/workflows/deploy.yml/badge.svg?branch=main"></a>
+</p>
+
 旧版单系统说明已归档为：[SIEVOX 学生权益反馈系统 v1](./docs/SIEVOX学生权益反馈系统.v1.md)。
 
 ## 当前平台定位
